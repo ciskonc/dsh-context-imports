@@ -22,7 +22,8 @@ test -f "$TGZ" || { echo "expected tarball $TGZ not found"; exit 1; }
 echo "::endgroup::"
 
 echo "::group::dsh plugin add"
-dsh plugin --profile web add "$TGZ"
+# 必须绝对路径：相对路径会被 pnpm 当作 registry 包名拉远端（CI 实测 404）
+dsh plugin --profile web add "$PWD/$TGZ"
 echo "::endgroup::"
 
 echo "::group::Verify"
