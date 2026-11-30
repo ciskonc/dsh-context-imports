@@ -1,0 +1,95 @@
+# dsh-context-imports CI — 方案 §6.1（20261130_e2e规范与CI-CD方案 v0.2）
+# 两 job：build-test（构建+全部本地检查）→ install-verify（干净环境 dsh plugin add 实装）
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: {} # 供 release.yml 复用（发布前重跑全量门禁）
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DSH_PINNED: "0.2.2-rc.5" # 实测兼容矩阵钉住版本
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Install pinned DSH host
+        run: |
+          npm i -g pnpm@10
+          npm i -g @deepseek-ai/dsh@"$DSH_PINNED"
+          echo "DSH_CHECKOUT=$(npm root -g)/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+
+      - name: Build (host + client)
+        run: npm run build && npm run build:client
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Dist anchors + locale checks
+        run: node scripts/check-dist.mjs
+
+      - name: Benchmarks (90 cases)
+        run: npm test
+
+      - name: Test discipline scan (force/dispatchEvent/dom-click/waitForTimeout/runPlugin)
+        run: node scripts/check-test-discipline.mjs
+
+      - name: Release leak scan + pack whitelist
+        run: node scripts/check-release.mjs
+
+      - name: Headless E2E (S1 factory default + patch override)
+        run: node scripts/ci/headless-e2e.mjs
+
+      - name: Pack artifact
+        run: npm pack --dry-run # 清单已由 check-release 校验；此处不产出 tgz（实包发布只走 release.yml）
+
+  install-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build-test
+    env:
+      DSH_HOME: /tmp/dsh-home-ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Restore global DSH install
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm-global
+          key: dsh-${{ env.DSH_PINNED }}
+
+      - name: Install pinned DSH host
+        run: |
+          npm config set prefix ~/.npm-global
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          if [ ! -d "$HOME/.npm-global/lib/node_modules/@deepseek-ai/dsh" ]; then
+            npm i -g pnpm@10
+            npm i -g @deepseek-ai/dsh@"$DSH_PINNED"
+          fi
+          test -d "$HOME/.npm-global/lib/node_modules/@deepseek-ai/dsh" # 前置断言：宿主确实在位
+          echo "DSH_CHECKOUT=$HOME/.npm-global/lib/node_modules/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+
+      - name: Fresh DSH_HOME + plugin add (real install path)
+        run: bash scripts/ci/install-verify.sh

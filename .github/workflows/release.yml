@@ -1,0 +1,94 @@
+# dsh-context-imports release — 方案 §6.3（v0.2）
+# tag v* → 版本一致性校验 → 复用 ci.yml 全量门禁 → npm publish（NPM_TOKEN）→ gh release
+# 凭据路线已裁定：经典 Automation token（NPM_TOKEN secret），非 trusted publishing
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release # 防双 tag 并发发布
+  cancel-in-progress: false
+
+jobs:
+  guard-tag-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Tag must equal package.json version
+        run: |
+          expected="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "::error::tag $GITHUB_REF_NAME != package.json version $expected"
+            exit 1
+          fi
+
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [guard-tag-version, ci]
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (host + client)
+        run: npm run build && npm run build:client
+
+      - name: Skip if already published (re-run safety)
+        run: |
+          VER="v$(node -p "require('./package.json').version")"
+          if npm view dsh-context-imports@"$VER" version >/dev/null 2>&1; then
+            echo "::warning::$VER already on npm — skipping publish"
+            echo "SKIP_PUBLISH=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Publish
+        if: env.SKIP_PUBLISH != '1'
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Verify on registry (read-back)
+        if: env.SKIP_PUBLISH != '1'
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          got="$(npm view dsh-context-imports@"$VER" version)"
+          test "$got" = "$VER" || { echo "registry read-back mismatch: $got"; exit 1; }
+
+      - name: GitHub Release
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          TAG="$GITHUB_REF_NAME"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::warning::release $TAG exists — skipping"
+            exit 0
+          fi
+          {
+            echo "## dsh-context-imports@$VER"
+            echo
+            echo "- 实测 DSH 版本：0.2.0-rc.1 ~ 0.2.2-rc.5（CI 钉住 $DSH_PINNED）"
+            echo "- 安装：\`dsh plugin --profile web add dsh-context-imports@$VER\`"
+            echo "- volatile 配置保存后需重启实例生效（详见 README）"
+          } > body.md
+          gh release create "$TAG" --title "$TAG" --notes-file body.md
+          gh release view "$TAG" --json body -q .body | grep -q "实测 DSH 版本" # 发布说明回读断言
+        env:
+          GH_TOKEN: ${{ github.token }}

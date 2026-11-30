@@ -1,0 +1,59 @@
+# weekly-drift — 方案 §6.2：每周一探测 DSH 宿主上游漂移（钉版兼容性）
+# 对齐 WeKnora run-in-dsh 实况：每周 cron，非 nightly
+name: weekly-drift
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # 周一 03:00 UTC
+  workflow_dispatch: {}
+
+concurrency:
+  group: weekly-drift
+  cancel-in-progress: false
+
+permissions:
+  issues: write # 漂移自动开 issue
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true # 漂移探测失败不红主干，靠 issue 报告
+    strategy:
+      matrix:
+        DSH_PINNED: ["latest", "0.2.2-rc.5"] # 上游最新 vs 当前钉版
+    env:
+      DSH_PINNED: ${{ matrix.DSH_PINNED }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Install DSH ${{ matrix.DSH_PINNED }}
+        run: |
+          npm i -g pnpm@10
+          npm i -g @deepseek-ai/dsh@"$DSH_PINNED"
+          echo "DSH_CHECKOUT=$(npm root -g)/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+
+      - name: Build + full gates
+        run: npm run build && npm run build:client && npm run typecheck && node scripts/check-dist.mjs && npm test && node scripts/check-release.mjs
+
+      - name: Headless E2E
+        run: node scripts/ci/headless-e2e.mjs
+
+      - name: Open drift issue on failure
+        if: failure()
+        run: |
+          TITLE="weekly-drift: DSH@$DSH_PINNED broke the gates"
+          EXISTS=$(gh issue list --search "$TITLE in:title" --state open --json number -q 'length')
+          if [ "$EXISTS" = "0" ]; then
+            gh issue create --title "$TITLE" --body "每周一漂移探测在 DSH@$DSH_PINNED 上失败。运行页：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID（job: $GITHUB_JOB）。请按 ARTIFACTS/compatibility.md 更新兼容矩阵并决定是否重新钉版。"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

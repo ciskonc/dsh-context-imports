@@ -22,7 +22,7 @@ if (!input) {
 
 let lines
 if (input.endsWith('.zstd')) {
-  const candidates = [process.env.ZSTD, 'zstd', 'C:/Users/Gamer/AppData/Local/Microsoft/WinGet/Packages/oschwartz10612.Poppler_Microsoft.Winget.Source_8wekyb3d8bbwe/poppler-25.07.0/Library/bin/zstd.exe'].filter(Boolean)
+  const candidates = [process.env.ZSTD, 'zstd'].filter(Boolean)
   let out
   for (const bin of candidates) {
     try {
