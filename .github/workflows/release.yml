@@ -38,6 +38,8 @@ jobs:
     timeout-minutes: 10
     needs: [guard-tag-version, ci]
     environment: npm
+    permissions:
+      contents: write # gh release create 需要写权限（默认 GITHUB_TOKEN 只读）
     env:
       DSH_PINNED: 0.2.2-rc.5
     steps:
