@@ -27,7 +27,7 @@ dsh plugin --profile web add "$PWD/$TGZ"
 echo "::endgroup::"
 
 echo "::group::Verify"
-dsh plugin list 2>&1 | tee /tmp/plugin-list.txt
+dsh plugin list --profile web 2>&1 | tee /tmp/plugin-list.txt
 grep -q "$NAME" /tmp/plugin-list.txt || { echo "plugin $NAME not listed after add"; exit 1; }
 INSTALLED="$(find "$DSH_HOME" -type d -path "*node_modules/$NAME" -print -quit)"
 test -n "$INSTALLED" || { echo "installed dir for $NAME not found under DSH_HOME"; exit 1; }
