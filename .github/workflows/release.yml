@@ -72,12 +72,21 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - name: Verify on registry (read-back)
+      - name: Verify on registry (read-back with retry)
         if: env.SKIP_PUBLISH != '1'
         run: |
           VER="$(node -p "require('./package.json').version")"
-          got="$(npm view dsh-context-imports@"$VER" version)"
-          test "$got" = "$VER" || { echo "registry read-back mismatch: $got"; exit 1; }
+          # registry 处理有延迟（npm notice 明示 may take a few minutes），立即查会 404
+          for i in 1 2 3 4 5 6; do
+            if got="$(npm view dsh-context-imports@"$VER" version 2>/dev/null)"; then
+              test "$got" = "$VER" || { echo "registry read-back mismatch: $got"; exit 1; }
+              echo "read-back OK: $got"
+              exit 0
+            fi
+            echo "attempt $i: not visible yet, waiting 30s..."
+            sleep 30
+          done
+          echo "version $VER not visible on registry after retries"; exit 1
 
       - name: GitHub Release
         run: |
