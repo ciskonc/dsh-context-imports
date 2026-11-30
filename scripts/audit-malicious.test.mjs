@@ -22,7 +22,7 @@ import {
   mkdtempSync, mkdirSync, writeFileSync, unlinkSync, renameSync, symlinkSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 const modulePath = new URL('../lib/index.js', import.meta.url).href
 const { apply } = await import(modulePath)
@@ -421,7 +421,7 @@ await check('D3-06a relative traversal is refused with a visible outside-note', 
   const root = mkdtempSync(join(tmpdir(), 'dsh-ci-audit-'))
   const outer = mkdtempSync(join(tmpdir(), 'dsh-outer-'))
   writeFileSync(join(outer, 'secret.md'), 'TRAVERSAL_MARKER\n', 'utf8')
-  writeFileSync(join(root, 'AGENTS.md'), `# root\n\n@../${outer.split('\\').pop()}/secret.md\n`, 'utf8')
+  writeFileSync(join(root, 'AGENTS.md'), `# root\n\n@../${basename(outer)}/secret.md\n`, 'utf8')
   const { injected } = await runPlugin({ entry: defaultEntry, session: makeSession(root) })
   assert.equal(injected.length, 1, 'exactly one message expected either way')
   const text = injected[0]
