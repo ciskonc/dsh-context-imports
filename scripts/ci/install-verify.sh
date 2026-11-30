@@ -27,7 +27,8 @@ dsh plugin --profile web add "$PWD/$TGZ"
 echo "::endgroup::"
 
 echo "::group::Verify"
-dsh plugin list --profile web 2>&1 | tee /tmp/plugin-list.txt
+# --profile 是全局选项，必须放在子命令前（add 同款语序；放后面 commander 不识别）
+dsh plugin --profile web list 2>&1 | tee /tmp/plugin-list.txt
 grep -q "$NAME" /tmp/plugin-list.txt || { echo "plugin $NAME not listed after add"; exit 1; }
 INSTALLED="$(find "$DSH_HOME" -type d -path "*node_modules/$NAME" -print -quit)"
 test -n "$INSTALLED" || { echo "installed dir for $NAME not found under DSH_HOME"; exit 1; }
