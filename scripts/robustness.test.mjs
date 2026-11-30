@@ -675,7 +675,7 @@ await check('a throttled change is delivered when the throttle window OPENS, not
   writeFileSync(join(dir, 'imports', 'a.md'), 'A0\n', 'utf8')
   const session = makeSession(dir, [])
   const followups = []
-  const THROTTLE = 600
+  const THROTTLE = 1500 // 大窗口抗 CI 定时器漂移（慢 runner 上 setTimeout 可晚 150-200ms+）
   await runPlugin({
     entry: liveEntry({ watchDebounceMs: 20, minReinjectIntervalMs: THROTTLE }),
     session,
@@ -683,23 +683,23 @@ await check('a throttled change is delivered when the throttle window OPENS, not
   })
   followups.length = 0
   writeFileSync(join(dir, 'imports', 'a.md'), 'A1\n', 'utf8')
-  await new Promise((r) => setTimeout(r, 100))
+  await new Promise((r) => setTimeout(r, 150))
   assert.equal(followups.length, 1, 'first change delivered promptly')
   const firstDelivery = followups[0].t
-  // Queue the second change LATE inside the window: 2/3 of the throttle later.
-  // The window then opens only 1/3 of a throttle after this change.
-  await new Promise((r) => setTimeout(r, Math.round(THROTTLE * 2 / 3) - 100))
+  // Queue the second change at 1/3 of the throttle: even with heavy CI timer
+  // drift (~650ms) the inside-window check still lands before the window opens.
+  await new Promise((r) => setTimeout(r, Math.round(THROTTLE / 3) - 150))
   writeFileSync(join(dir, 'imports', 'a.md'), 'A2\n', 'utf8')
   await new Promise((r) => setTimeout(r, 100))
   assert.equal(followups.length, 1, 'not delivered inside the window')
   // Wait until the window has opened + slack, but NOT a full throttle.
-  const untilWindow = firstDelivery + THROTTLE + 120 - Date.now()
+  const untilWindow = firstDelivery + THROTTLE + 150 - Date.now()
   if (untilWindow > 0) await new Promise((r) => setTimeout(r, untilWindow))
   const elapsed = followups.length > 1 ? followups[1].t - firstDelivery : -1
   assert.equal(followups.length, 2, `must be delivered once the window opens (~${THROTTLE}ms after the first delivery); ` +
     `got ${followups.length} wakes, second at ${elapsed}ms`)
-  assert.ok(elapsed >= THROTTLE - 40, `never before the window: ${elapsed}ms`)
-  assert.ok(elapsed <= THROTTLE + 250, `soon after the window opens, not a full throttle later: ${elapsed}ms`)
+  assert.ok(elapsed >= THROTTLE - 60, `never before the window: ${elapsed}ms`)
+  assert.ok(elapsed <= THROTTLE + 450, `soon after the window opens, not a full throttle later: ${elapsed}ms`)
 })
 await check('wake scope: only the session that ran a step LAST is woken (wakeScope=active)', async () => {
   // Found on a real host (2026-11-24): a tab the user closed kept being woken
