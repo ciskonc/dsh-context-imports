@@ -87,7 +87,11 @@ async function scenario({ label, dsh, home, env, patchRows, fixtureDir }) {
     assert.equal(boot.code, 0, `headless run must exit 0:\n${boot.stderr}`)
     const req = model.requests.at(0)
     assert.ok(req, 'fake model must receive at least one request')
-    const injected = req.messages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('\n')
+    // DSH 0.3.0 serializes a user message as an array of `{ type: 'text', text }` parts; 0.2.x sent a plain string.
+    const messageText = (m) => typeof m.content === 'string'
+      ? m.content
+      : Array.isArray(m.content) ? m.content.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\n') : ''
+    const injected = req.messages.map(messageText).join('\n')
     assert.match(injected, /<file path=/, 'injected context must contain <file path=…> blocks')
     return { injected }
   } finally {
