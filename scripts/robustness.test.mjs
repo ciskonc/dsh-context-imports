@@ -11,9 +11,11 @@
  *   - injection decisions against a mock durable surface
  *   - incremental injection: a newly loaded instruction file adds only its own
  *   - no duplicate injection for a file already in the context
- *   - re-seed after the surface lost the block (compaction)
- *   - the host's three instruction-scope sources (inbox / batch / surface)
- */
+  *   - re-seed after the surface lost the block (compaction)
+  *   - the host's three instruction-scope sources (inbox / batch / surface)
+ *   - the surface readers across host generations (readEvents / legacy
+ *     eventAt / none) and the node-membership filter
+  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -73,29 +75,61 @@ function instructionMessage(scopes, baselineIdentity) {
   )
 }
 
-function makeSession(cwd, surfaceMessages) {
+/**
+ * A mock session.
+ *
+ * `options.compacted` lists the 1-based seqs of `surfaceMessages` that were
+ * compacted OUT of the surface: the event stays in the session log (a batch
+ * read still returns it) but the model-visible surface no longer shows it —
+ * the shape the plugin has to filter correctly.
+ *
+ * `options.reader` picks the host generation: 'readEvents' (0.3.0+, the
+ * default), 'eventAt' (0.2.x legacy: no readEvents at all), 'none' (a
+ * surface nothing can read) or 'both' (so a test can assert which reader
+ * the plugin picks).
+ */
+function makeSession(cwd, surfaceMessages = [], options = {}) {
   const events = new Map()
   const nodes = []
+  const compacted = new Set(options.compacted ?? [])
   surfaceMessages.forEach((message, index) => {
     const seq = index + 1
     events.set(seq, { ...message, seq })
-    nodes.push(seq)
+    if (!compacted.has(seq)) nodes.push(seq)
   })
-  return {
+  const calls = { readEvents: [], eventAt: [] }
+  const session = {
     header: { cwd },
     surface: { nodes },
+    // The seqs still in the session log — a compacted message stays there.
+    logSeqs: [...events.keys()],
+    // Every reader call, so a test can assert WHICH reader was used.
+    calls,
+  }
+  const reader = options.reader ?? 'readEvents'
+  if (reader === 'readEvents' || reader === 'both') {
     // The plugin reads the surface through Session.readEvents — the host's
     // non-deprecated async reader (eventAt/snapshotEvents are @deprecated,
-    // new calls prohibited). The mock deliberately does NOT offer eventAt,
-    // so any code path still on the old call fails here instead of passing.
-    async readEvents(fromSeq = 0, toSeqExclusive = events.size + 1) {
+    // new calls prohibited). The default mock deliberately does NOT offer
+    // eventAt, so a code path still on the old call fails here instead of
+    // passing.
+    session.readEvents = async (fromSeq = 0, toSeqExclusive = events.size + 1) => {
+      calls.readEvents.push([fromSeq, toSeqExclusive])
       const out = []
       for (const [seq, event] of events) {
         if (seq >= fromSeq && seq < toSeqExclusive) out.push(event)
       }
       return out
-    },
+    }
   }
+  if (reader === 'eventAt' || reader === 'both') {
+    // The legacy 0.2.x reader: one synchronous read per sequence number.
+    session.eventAt = (seq) => {
+      calls.eventAt.push(seq)
+      return events.get(seq)
+    }
+  }
+  return session
 }
 
 /** Watch-event callbacks registered by the plugin, keyed by session object. */
@@ -171,14 +205,21 @@ async function runPluginMulti({ entry, steps, scene = 'startup' }) {
   const created = listeners.get('agent/created')
   const preStep = listeners.get('agent/pre-step')
   let n = 0
+  const injected = []
   for (const { session, capture } of steps) {
     const id = `agent-${++n}`
     if (created) created({ source: scene, agent: { session, id } })
     const agent = { session, id, inbox: { nextStep: [] }, followup: capture ? (m) => capture(m) : undefined }
     const decision = { kind: 'continue', messages: [] }
-    if (preStep) await preStep({ agent, signal: new AbortController().signal }, async () => decision)
+    const result = preStep
+      ? await preStep({ agent, signal: new AbortController().signal }, async () => decision)
+      : decision
+    for (const message of (result?.messages ?? []).filter((m) => m?.source?.kind === 'context-imports')) {
+      injected.push((message.content ?? []).map((part) => part.text ?? '').join('\n'))
+    }
   }
   return {
+    injected,
     dispose() {
       for (const d of disposers.splice(0)) d()
     },
@@ -443,7 +484,116 @@ await check('an unreadable surface does not crash the step', async () => {
 })
 
 /* ------------------------------------------------------------------ *
- * 4. Scene gating
+ * 4. Surface readers across host generations
+ *
+ * The host's surface is read through Session.readEvents (DSH 0.3.0+).
+ * DSH 0.2.x has no readEvents at all — only the deprecated per-seq eventAt
+ * — and a host with neither reader leaves the surface unreadable. These
+ * cases pin the reader choice, the node-membership filter (the session log
+ * may still hold an event the surface no longer shows) and the ledger
+ * fallback.
+ * ------------------------------------------------------------------ */
+
+console.log('\nsurface readers')
+
+await check('a block compacted out of the surface is seeded again although the log still holds it', async () => {
+  // The session log keeps the old injection (a batch read still returns it)
+  // but compaction removed it from the model-visible surface. The surface
+  // decides (iron rule 5): the block must be seeded again.
+  const first = await runPlugin({ entry: defaultEntry, session: makeSession(root, []) })
+  assert.equal(first.injected.length, 1)
+  const session = makeSession(
+    root,
+    [
+      // The compacted event sits BETWEEN two surviving nodes: the batch read
+      // spans the whole range, so the node-membership filter is what decides
+      // whether the old injection still counts.
+      userMessage({ kind: 'user' }, 'an earlier user message'),
+      userMessage({ kind: 'context-imports', form: 'instructions' }, first.injected[0]),
+      userMessage({ kind: 'user' }, 'a later user message'),
+    ],
+    { compacted: [2] },
+  )
+  // The shape this case needs: in the log, out of the surface.
+  assert.ok(session.logSeqs.includes(2), 'the log still holds the compacted event')
+  assert.ok(!session.surface.nodes.includes(2), 'the surface no longer shows it')
+  assert.ok(session.surface.nodes.includes(1) && session.surface.nodes.includes(3), 'the nodes around it survive')
+  const again = await runPlugin({ entry: defaultEntry, session })
+  assert.equal(again.injected.length, 1, 'a block the surface lost must be seeded again')
+  assert.match(again.injected[0], /ROOT_EXTRA_MARKER/)
+})
+
+await check('a block still on the surface is not seeded again, whatever else the log holds', async () => {
+  const first = await runPlugin({ entry: defaultEntry, session: makeSession(root, []) })
+  assert.equal(first.injected.length, 1)
+  const session = makeSession(
+    root,
+    [
+      userMessage({ kind: 'context-imports', form: 'instructions' }, first.injected[0]),
+      userMessage({ kind: 'user' }, 'a later user message'),
+      userMessage({ kind: 'user' }, 'the newest user message'),
+    ],
+    { compacted: [2] },
+  )
+  assert.ok(session.surface.nodes.includes(1), 'the injection is still visible')
+  const again = await runPlugin({ entry: defaultEntry, session })
+  assert.equal(again.injected.length, 0, 'a visible block must not be sent twice')
+})
+
+await check('a 0.2.x host (eventAt only): the surface copy still dedups the block', async () => {
+  // DSH 0.2.x has no readEvents; the deprecated per-seq reader is the only
+  // way to read that host's surface, so the block on it must still dedup.
+  const first = await runPlugin({ entry: defaultEntry, session: makeSession(root, []) })
+  assert.equal(first.injected.length, 1)
+  const session = makeSession(
+    root,
+    [userMessage({ kind: 'context-imports', form: 'instructions' }, first.injected[0])],
+    { reader: 'eventAt' },
+  )
+  const again = await runPlugin({ entry: defaultEntry, session })
+  assert.equal(again.injected.length, 0, 'the legacy surface copy must dedup the block')
+  assert.ok(session.calls.eventAt.length > 0, 'that host must be read through eventAt')
+  assert.equal(session.calls.readEvents.length, 0, 'readEvents does not exist on that host')
+})
+
+await check('a 0.2.x host (eventAt only): host-loaded instruction files are still expanded', async () => {
+  // The scope of an agent-instructions message lives on the surface; without
+  // a surface read the expansion of a project-scoped @import would be lost.
+  const scope = `proj\u0000AGENTS.md`
+  const session = makeSession(root, [instructionMessage([scope], projectRootIdentity)], {
+    reader: 'eventAt',
+  })
+  const { injected } = await runPlugin({ entry: defaultEntry, session })
+  assert.equal(injected.length, 1)
+  assert.match(injected[0], /PROJ_RULES_MARKER/)
+})
+
+await check('a modern host is never read through the deprecated eventAt', async () => {
+  const scope = `proj\u0000AGENTS.md`
+  const session = makeSession(root, [instructionMessage([scope], projectRootIdentity)], {
+    reader: 'both',
+  })
+  const { injected } = await runPlugin({ entry: defaultEntry, session })
+  assert.equal(injected.length, 1)
+  assert.ok(session.calls.readEvents.length > 0, 'a modern host is read through readEvents')
+  assert.equal(session.calls.eventAt.length, 0, 'the deprecated per-seq reader must stay untouched')
+})
+
+await check('a host with no reader at all falls back to the process ledger', async () => {
+  // Nothing can read that surface: the ledger answers, so the block is sent
+  // once and not again in the next step of the same session.
+  const session = makeSession(root, [], { reader: 'none' })
+  const run = await runPluginMulti({ entry: defaultEntry, steps: [{ session }, { session }] })
+  try {
+    assert.equal(run.injected.length, 1, `exactly one copy across two steps, got ${run.injected.length}`)
+    assert.match(run.injected[0], /ROOT_EXTRA_MARKER/)
+  } finally {
+    run.dispose()
+  }
+})
+
+/* ------------------------------------------------------------------ *
+ * 5. Scene gating
  * ------------------------------------------------------------------ */
 
 console.log('\nscene gating')
@@ -469,7 +619,7 @@ await check('a scene inside injectOn injects', async () => {
 })
 
 /* ------------------------------------------------------------------ *
- * 5. Live mode (file watching)
+ * 6. Live mode (file watching)
  * ------------------------------------------------------------------ */
 
 console.log('\nlive mode')
@@ -928,6 +1078,30 @@ await check('the wake message is a host notice with a one-line summary (C2)', as
   // The model-facing body is unchanged: the full localized sentence.
   const text = wake?.content?.[0]?.text ?? ''
   assert.match(text, /changed on disk/, 'the full wake sentence stays in the message body')
+})
+
+await check('a long file name lands the wake summary exactly on the host 120-char bound', async () => {
+  // The host bounds a notice summary at 120 chars and ellipsizes there. A
+  // long injected label must land exactly on that bound — not 121, not a
+  // bare cut without the ellipsis.
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ci-longname-'))
+  mkdirSync(join(dir, 'imports'), { recursive: true })
+  const longName = `${'n'.repeat(150)}.md`
+  writeFileSync(join(dir, 'AGENTS.md'), `# root\n\n@imports/${longName}\n`, 'utf8')
+  writeFileSync(join(dir, 'imports', longName), 'LONG_NAME_MARKER\n', 'utf8')
+  const session = makeSession(dir, [])
+  const followups = []
+  await runPlugin({
+    entry: liveEntry({ watchDebounceMs: 50, minReinjectIntervalMs: 50 }),
+    session,
+    captureFollowup: (message) => followups.push(message),
+  })
+  watchFile(join(dir, 'imports', longName))
+  await waitOut()
+  assert.equal(followups.length, 1, 'the change wakes once')
+  const summary = followups[0]?.source?.summary ?? ''
+  assert.equal(summary.length, 120, `the summary must land on the host bound, got ${summary.length}: ${summary}`)
+  assert.ok(summary.endsWith('…'), `the summary must be ellipsized, got: ${summary}`)
 })
 
 await check('churn throttle: bursts inside the window wake once', async () => {

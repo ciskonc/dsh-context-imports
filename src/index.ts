@@ -620,11 +620,19 @@ interface SessionLike {
   surface?: { nodes: ArrayLike<number> }
   /**
    * The host's non-deprecated event reader (Session.readEvents): an async
-   * range read whose range is captured when the call starts. The synchronous
-   * eventAt/snapshotEvents are @deprecated — new calls prohibited — so the
-   * surface scans below go through readEvents only.
+   * range read whose range is captured when the call starts. Present from
+   * DSH 0.3.0 on, and the ONLY reader used when the host has it.
    */
   readEvents?(fromSeq?: number, toSeqExclusive?: number): Promise<readonly SurfaceEvent[]>
+  /**
+   * The legacy synchronous per-seq reader. The host marks it @deprecated
+   * ("new calls prohibited"), but DSH 0.2.x — still inside our declared
+   * `engines.dsh >= 0.2.0` range — has NO readEvents at all (it arrived in
+   * 0.3.0), so on those hosts this is the only way to read the surface.
+   * It is therefore called ONLY when readEvents is absent: on 0.3.0+/0.4
+   * hosts the deprecated call never happens.
+   */
+  eventAt?(seq: number): SurfaceEvent | undefined
 }
 
 interface SurfaceEvent {
@@ -649,16 +657,26 @@ function nodeRange(seqs: number[]): { from: number; to: number } | undefined {
   return { from, to: to + 1 }
 }
 
-/** Every user/message event currently visible on the session surface. */
-async function surfaceUserMessages(session: SessionLike): Promise<SurfaceEvent[]> {
-  const out: SurfaceEvent[] = []
-  try {
-    const nodes = session.surface?.nodes
-    const readEvents = session.readEvents
-    if (!nodes || !readEvents) return out
-    const seqs = Array.from(nodes)
+/**
+ * The events the session surface still shows, or undefined when the surface
+ * cannot be read at all.
+ *
+ * Reader selection (DSH 0.2.0 → 0.4.x):
+ *   - readEvents (0.3.0+): one async batch read of the node range, then the
+ *     node-membership filter. The only reader used on modern hosts, so the
+ *     deprecated per-seq call never happens there.
+ *   - eventAt (0.2.x): those hosts have no readEvents, so fall back to the
+ *     pre-0.3 read shape — one eventAt per surface node. The event is read BY
+ *     its node seq, so it sits on the surface by construction and needs no
+ *     membership filter (same semantics as the 0.2.x-only code path).
+ *   - neither: the surface is unreadable → undefined, and the caller falls
+ *     back to the process ledger (tri-state 'unknown').
+ */
+async function readSurfaceEvents(session: SessionLike, seqs: number[]): Promise<SurfaceEvent[] | undefined> {
+  const readEvents = session.readEvents
+  if (readEvents) {
     const range = nodeRange(seqs)
-    if (range === undefined) return out
+    if (range === undefined) return []
     // One batch read for the whole node range. The node list is taken in the
     // same synchronous block as the readEvents call, and readEvents captures
     // its range when the call starts, so the two cannot drift apart. Only the
@@ -666,15 +684,38 @@ async function surfaceUserMessages(session: SessionLike): Promise<SurfaceEvent[]
     // out of the surface must not count (iron rule 5 — the surface decides).
     const nodeSeqs = new Set(seqs)
     const events = await readEvents.call(session, range.from, range.to)
+    const out: SurfaceEvent[] = []
     for (const event of events) {
       if (event?.type !== 'user/message') continue
       if (event.seq === undefined || !nodeSeqs.has(event.seq)) continue
       out.push(event)
     }
-  } catch {
     return out
   }
-  return out
+  const eventAt = session.eventAt
+  if (eventAt) {
+    // Legacy host (0.2.x): one read per surface node. Reading BY the node
+    // seq proves membership — no second filter needed.
+    const out: SurfaceEvent[] = []
+    for (const seq of seqs) {
+      const event = eventAt.call(session, seq) as SurfaceEvent | undefined
+      if (event?.type === 'user/message') out.push(event)
+    }
+    return out
+  }
+  return undefined
+}
+
+/** Every user/message event currently visible on the session surface. */
+async function surfaceUserMessages(session: SessionLike): Promise<SurfaceEvent[]> {
+  try {
+    const nodes = session.surface?.nodes
+    if (!nodes) return []
+    const events = await readSurfaceEvents(session, Array.from(nodes))
+    return events ?? []
+  } catch {
+    return []
+  }
 }
 
 /** Concatenated text of one message event. */
@@ -860,19 +901,14 @@ function isOursSource(src: unknown): boolean {
 async function surfaceInjectionState(session: SessionLike): Promise<'visible' | 'absent' | 'unknown'> {
   try {
     const nodes = session.surface?.nodes
-    const readEvents = session.readEvents
-    if (!nodes || !readEvents) return 'unknown'
-    const seqs = Array.from(nodes)
-    const range = nodeRange(seqs)
-    if (range === undefined) return 'absent'
-    // Same batch-read shape as surfaceUserMessages: node list and range are
-    // captured in one synchronous block, and only events still on the surface
-    // count toward "already injected".
-    const nodeSeqs = new Set(seqs)
-    const events = await readEvents.call(session, range.from, range.to)
+    if (!nodes) return 'unknown'
+    // Same read shape as surfaceUserMessages: only events still on the
+    // surface count toward "already injected". A host with no reader at all
+    // (neither readEvents nor the legacy eventAt) leaves the surface
+    // unreadable — the ledger decides.
+    const events = await readSurfaceEvents(session, Array.from(nodes))
+    if (events === undefined) return 'unknown'
     for (const event of events) {
-      if (event?.type !== 'user/message') continue
-      if (event.seq === undefined || !nodeSeqs.has(event.seq)) continue
       if (isOursSource(event.data?.source)) return 'visible'
     }
     return 'absent'
