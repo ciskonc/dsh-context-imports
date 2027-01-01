@@ -21,7 +21,7 @@ jobs:
     continue-on-error: true # 漂移探测失败不红主干，靠 issue 报告
     strategy:
       matrix:
-        DSH_PINNED: ["latest", "0.2.2-rc.5"] # 上游最新 vs 当前钉版
+        DSH_PINNED: ["latest", "0.4.0-rc.2"] # 上游最新 vs 当前钉版
     env:
       DSH_PINNED: ${{ matrix.DSH_PINNED }}
     steps:

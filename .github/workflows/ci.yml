@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DSH_PINNED: "0.2.2-rc.5" # 实测兼容矩阵钉住版本
+  DSH_PINNED: "0.4.0-rc.2" # 实测兼容矩阵钉住版本
 
 jobs:
   build-test:
