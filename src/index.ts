@@ -17,12 +17,13 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent' // pulls the cordis Events augmentation (agent/created, agent/pre-step)
+import type {} from '@deepseek-ai/dsh-llm/types' // v0.4.0+: map entries merge on the /types module, not the package root (upgrade guide llm-type-map-declarations)
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 
 export const name = 'dsh-context-imports'
 
-/** Message source kind registered into the dsh-llm source map (0.1.7 pattern). */
+/** Message source kind registered into the dsh-llm source map (declared on `@deepseek-ai/dsh-llm/types` since the v0.4.0 upgrade guide). */
 export interface ContextImportsSource {
   kind: 'context-imports'
   form: 'instructions'
@@ -33,13 +34,23 @@ export interface ContextImportsSource {
  * `context-imports`: the pre-step `inBatch` guard skips a step whose batch
  * already carries one of our injection messages, and the whole point of the
  * wake turn is for the NEXT gate evaluation to inject the changed files.
+ *
+ * `form: 'notice'` + `summary` is the host's own vocabulary for "a one-off
+ * account of something that just happened, shown without expanding" (dsh-llm
+ * ContextForm): the conversation view renders the summary as the wake reason.
+ * The old invented `form: 'wake'` is not in that vocabulary, so the
+ * conversation view showed the wake opaquely and the reason was only visible
+ * on the trajectory page (known limitation C2).
  */
 export interface ContextImportsWakeSource {
   kind: 'context-imports-wake'
-  form: 'wake'
+  /** Host ContextForm value: a one-off account that supersedes nothing. */
+  form: 'notice'
+  /** One-line account of the wake, bounded by the host's notice rule. */
+  summary: string
 }
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'context-imports': ContextImportsSource
     'context-imports-wake': ContextImportsWakeSource
@@ -47,6 +58,22 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 const SOURCES = ['startup', 'resume', 'clear', 'compact'] as const
+
+/**
+ * The host's bound for one `notice` summary (dsh-llm CONTEXT_SUMMARY_MAX_CHARS).
+ * Mirrored locally instead of imported: the export is present from 0.3.0-rc.1
+ * on, but engines.dsh only promises >=0.2.0, and a missing named export is an
+ * ESM link-time failure for the whole plugin — not worth the risk for three
+ * lines. Same rule as the host's boundContextSummary: ellipsize at the bound.
+ */
+const NOTICE_SUMMARY_MAX_CHARS = 120
+
+/** Bound one summary with the host's ellipsis rule. */
+function boundNoticeSummary(summary: string): string {
+  return summary.length <= NOTICE_SUMMARY_MAX_CHARS
+    ? summary
+    : `${summary.slice(0, NOTICE_SUMMARY_MAX_CHARS - 1)}…`
+}
 
 export interface Config {
   /** Extra files to inject (relative to session cwd, or absolute). */
@@ -591,24 +618,58 @@ function renderBundle(cfg: Config, bundle: Bundle): string | undefined {
 interface SessionLike {
   header?: { cwd?: string }
   surface?: { nodes: ArrayLike<number> }
-  eventAt?(seq: number): unknown
+  /**
+   * The host's non-deprecated event reader (Session.readEvents): an async
+   * range read whose range is captured when the call starts. The synchronous
+   * eventAt/snapshotEvents are @deprecated — new calls prohibited — so the
+   * surface scans below go through readEvents only.
+   */
+  readEvents?(fromSeq?: number, toSeqExclusive?: number): Promise<readonly SurfaceEvent[]>
 }
 
 interface SurfaceEvent {
   type?: string
+  /** Event sequence number within the session log (SessionEvent.seq). */
+  seq?: number
   data?: { source?: unknown; content?: unknown }
 }
 
+/**
+ * The seq range covering one surface node list, or undefined for an empty
+ * list. readEvents takes a half-open range, so the end is exclusive.
+ */
+function nodeRange(seqs: number[]): { from: number; to: number } | undefined {
+  if (seqs.length === 0) return undefined
+  let from = seqs[0]
+  let to = seqs[0]
+  for (const s of seqs) {
+    if (s < from) from = s
+    if (s > to) to = s
+  }
+  return { from, to: to + 1 }
+}
+
 /** Every user/message event currently visible on the session surface. */
-function surfaceUserMessages(session: SessionLike): SurfaceEvent[] {
+async function surfaceUserMessages(session: SessionLike): Promise<SurfaceEvent[]> {
   const out: SurfaceEvent[] = []
   try {
     const nodes = session.surface?.nodes
-    const eventAt = session.eventAt
-    if (!nodes || !eventAt) return out
-    for (const seq of Array.from(nodes)) {
-      const event = eventAt.call(session, seq) as SurfaceEvent | undefined
-      if (event?.type === 'user/message') out.push(event)
+    const readEvents = session.readEvents
+    if (!nodes || !readEvents) return out
+    const seqs = Array.from(nodes)
+    const range = nodeRange(seqs)
+    if (range === undefined) return out
+    // One batch read for the whole node range. The node list is taken in the
+    // same synchronous block as the readEvents call, and readEvents captures
+    // its range when the call starts, so the two cannot drift apart. Only the
+    // events the surface still shows are kept: a user/message event compacted
+    // out of the surface must not count (iron rule 5 — the surface decides).
+    const nodeSeqs = new Set(seqs)
+    const events = await readEvents.call(session, range.from, range.to)
+    for (const event of events) {
+      if (event?.type !== 'user/message') continue
+      if (event.seq === undefined || !nodeSeqs.has(event.seq)) continue
+      out.push(event)
     }
   } catch {
     return out
@@ -654,12 +715,12 @@ function userGlobalRoot(scope: string): string {
   return resolve(process.env.DSH_AGENTS_HOME?.trim() || join(homedir(), '.agents'))
 }
 
-function collectLoadedInstructions(
+async function collectLoadedInstructions(
   session: SessionLike,
   cwd: string,
   batch: readonly unknown[] = [],
   inbox: readonly unknown[] = [],
-): LoadedInstruction[] {
+): Promise<LoadedInstruction[]> {
   let projectRootRel = ''
   const scopes = new Map<string, { dir: string; candidate: string }>()
   const absorb = (source: unknown): void => {
@@ -701,7 +762,7 @@ function collectLoadedInstructions(
   for (const message of batch) {
     absorb((message as { source?: unknown })?.source)
   }
-  for (const message of surfaceUserMessages(session)) {
+  for (const message of await surfaceUserMessages(session)) {
     absorb(message.data?.source)
   }
 
@@ -746,9 +807,9 @@ function extractRenderedBlocks(text: string): string[] {
 }
 
 /** Blocks this plugin already injected into the session's visible surface. */
-function injectedBlockKeys(session: SessionLike): Set<string> {
+async function injectedBlockKeys(session: SessionLike): Promise<Set<string>> {
   const keys = new Set<string>()
-  for (const message of surfaceUserMessages(session)) {
+  for (const message of await surfaceUserMessages(session)) {
     if (!isOursSource(message.data?.source)) continue
     for (const block of extractRenderedBlocks(messageText(message))) keys.add(block)
   }
@@ -796,16 +857,22 @@ function isOursSource(src: unknown): boolean {
  * empty one: 'unknown' keeps the process ledger as fallback, 'absent'
  * overrides it.
  */
-function surfaceInjectionState(session: SessionLike): 'visible' | 'absent' | 'unknown' {
+async function surfaceInjectionState(session: SessionLike): Promise<'visible' | 'absent' | 'unknown'> {
   try {
     const nodes = session.surface?.nodes
-    const eventAt = session.eventAt
-    if (!nodes || !eventAt) return 'unknown'
-    for (const seq of Array.from(nodes)) {
-      const event = eventAt.call(session, seq) as
-        | { type?: string; data?: { source?: unknown } }
-        | undefined
+    const readEvents = session.readEvents
+    if (!nodes || !readEvents) return 'unknown'
+    const seqs = Array.from(nodes)
+    const range = nodeRange(seqs)
+    if (range === undefined) return 'absent'
+    // Same batch-read shape as surfaceUserMessages: node list and range are
+    // captured in one synchronous block, and only events still on the surface
+    // count toward "already injected".
+    const nodeSeqs = new Set(seqs)
+    const events = await readEvents.call(session, range.from, range.to)
+    for (const event of events) {
       if (event?.type !== 'user/message') continue
+      if (event.seq === undefined || !nodeSeqs.has(event.seq)) continue
       if (isOursSource(event.data?.source)) return 'visible'
     }
     return 'absent'
@@ -1017,7 +1084,8 @@ export function apply(ctx: Context, entry: Config): void {
    * The wake message carries its own source kind (`context-imports-wake`),
    * so the pre-step inBatch guard cannot mistake the wake turn for an
    * already-injected step; the changed file is injected by the regular gate
-   * inside that turn.
+   * inside that turn. The source is a host `notice` with a one-line summary,
+   * which is what the conversation view renders as the wake reason.
    */
   const deliverWake = (
     wakeKey: string,
@@ -1036,7 +1104,7 @@ export function apply(ctx: Context, entry: Config): void {
               text: wakeText([abs]),
             },
           ],
-          source: { kind: 'context-imports-wake', form: 'wake' },
+          source: { kind: 'context-imports-wake', form: 'notice', summary: wakeSummary([abs]) },
         }),
       )
     } catch (error) {
@@ -1066,6 +1134,27 @@ export function apply(ctx: Context, entry: Config): void {
       parts.push(wrapper.wakeDeletedText.replace('{files}', gone.map(labelOf).join(', ')))
     }
     return parts.join(' ')
+  }
+
+  /**
+   * The one-line reason for a wake, carried as the `form:'notice'` summary so
+   * the host conversation view can show WHY the agent woke (known limitation
+   * C2). The full localized sentence for the model stays in the message body
+   * (wakeText); this is the collapsed one-liner for the user, bounded by the
+   * host's notice rule. Reuses the same localized status words and file
+   * labels as the injection blocks, so both say the same thing.
+   */
+  const wakeSummary = (files: string[]): string => {
+    const changed = files.filter((f) => fingerprint(f) !== 'gone')
+    const gone = files.filter((f) => fingerprint(f) === 'gone')
+    const parts: string[] = []
+    if (changed.length > 0) {
+      parts.push(`${wrapper.wakeChanged}: ${changed.map(labelOf).join(', ')}`)
+    }
+    if (gone.length > 0) {
+      parts.push(`${wrapper.wakeDeleted}: ${gone.map(labelOf).join(', ')}`)
+    }
+    return boundNoticeSummary(parts.join('; '))
   }
 
   /**
@@ -1107,7 +1196,7 @@ export function apply(ctx: Context, entry: Config): void {
         target.agent.followup?.(
           createUserMessage({
             content: [{ type: 'text', text: wakeText(deliverable) }],
-            source: { kind: 'context-imports-wake', form: 'wake' },
+            source: { kind: 'context-imports-wake', form: 'notice', summary: wakeSummary(deliverable) },
           }),
         )
       } catch (error) {
@@ -1248,13 +1337,13 @@ export function apply(ctx: Context, entry: Config): void {
     try {
       signal.throwIfAborted()
       const cwd = session.header?.cwd ?? process.cwd()
-      const surface = surfaceInjectionState(session)
-      const already = surface === 'unknown' ? ledgerBlocks(session) : injectedBlockKeys(session)
+      const surface = await surfaceInjectionState(session)
+      const already = surface === 'unknown' ? ledgerBlocks(session) : await injectedBlockKeys(session)
       // Wrapper language follows the browser-resolved locale synced into our
       // own config by the client half; final fallback English.
       const wrapper = wrapperFor(cfg.detectedLocale || undefined)
       const loaded = cfg.expandLoadedInstructions
-        ? collectLoadedInstructions(session, cwd, decision.messages, inboxNextStep)
+        ? await collectLoadedInstructions(session, cwd, decision.messages, inboxNextStep)
         : []
       const bundle = await collectBundle(cfg, cwd, loaded, already, wrapper)
       const text = renderBundle(cfg, bundle)

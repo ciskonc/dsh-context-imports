@@ -85,14 +85,21 @@ function makeSession(cwd, surfaceMessages = []) {
   const nodes = []
   surfaceMessages.forEach((message, index) => {
     const seq = index + 1
-    events.set(seq, message)
+    events.set(seq, { ...message, seq })
     nodes.push(seq)
   })
   return {
     header: { cwd },
     surface: { nodes },
-    eventAt(seq) {
-      return events.get(seq)
+    // readEvents-only mock (no eventAt): the plugin reads the surface
+    // through the host's non-deprecated async reader; a stale eventAt call
+    // in the plugin would fail here.
+    async readEvents(fromSeq = 0, toSeqExclusive = events.size + 1) {
+      const out = []
+      for (const [seq, event] of events) {
+        if (seq >= fromSeq && seq < toSeqExclusive) out.push(event)
+      }
+      return out
     },
   }
 }

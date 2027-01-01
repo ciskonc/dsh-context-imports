@@ -78,14 +78,22 @@ function makeSession(cwd, surfaceMessages) {
   const nodes = []
   surfaceMessages.forEach((message, index) => {
     const seq = index + 1
-    events.set(seq, message)
+    events.set(seq, { ...message, seq })
     nodes.push(seq)
   })
   return {
     header: { cwd },
     surface: { nodes },
-    eventAt(seq) {
-      return events.get(seq)
+    // The plugin reads the surface through Session.readEvents — the host's
+    // non-deprecated async reader (eventAt/snapshotEvents are @deprecated,
+    // new calls prohibited). The mock deliberately does NOT offer eventAt,
+    // so any code path still on the old call fails here instead of passing.
+    async readEvents(fromSeq = 0, toSeqExclusive = events.size + 1) {
+      const out = []
+      for (const [seq, event] of events) {
+        if (seq >= fromSeq && seq < toSeqExclusive) out.push(event)
+      }
+      return out
     },
   }
 }
@@ -426,7 +434,7 @@ await check('an unreadable surface does not crash the step', async () => {
         throw new Error('surface is broken')
       },
     },
-    eventAt() {
+    async readEvents() {
       throw new Error('surface is broken')
     },
   }
@@ -617,6 +625,13 @@ await check('a wake caused by several files is one message listing all of them',
   assert.equal(followups.length, 1, `one wake for the whole batch, got ${followups.length}`)
   const text = followups[0]?.content?.[0]?.text ?? ''
   assert.ok(text.includes('imports/m1.md') && text.includes('imports/m2.md'), `both files are named; got: ${text}`)
+  // The batched wake carries the host notice form and names the files in its
+  // one-line summary (the conversation view shows exactly that summary).
+  assert.equal(followups[0]?.source?.form, 'notice', 'the batched wake is a host notice')
+  assert.ok(
+    (followups[0]?.source?.summary ?? '').includes('imports/m1.md'),
+    `the batched summary names the changed files; got: ${followups[0]?.source?.summary}`,
+  )
 })
 
 await check('a wake for a deleted file says so instead of claiming an injection', async () => {
@@ -634,6 +649,13 @@ await check('a wake for a deleted file says so instead of claiming an injection'
   const text = followups.map((m) => m?.content?.[0]?.text ?? '').join('\n')
   assert.match(text, /no longer exist/, `a deleted file is reported as gone; got: ${text || '(no wake)'}`)
   assert.ok(!/latest content is injected/.test(text), `it must not claim an injection; got: ${text}`)
+  // The notice summary must carry the deletion reason too (what the
+  // conversation view shows for the wake).
+  const summaries = followups.map((m) => m?.source?.summary ?? '').join('\n')
+  assert.ok(
+    followups.length >= 1 && summaries.includes('no longer exist'),
+    `the notice summary must report the deletion reason; got: ${summaries || '(no wake)'}`,
+  )
 })
 
 await check('two references on consecutive lines are not a spaced path', async () => {
@@ -866,6 +888,46 @@ await check('liveMode=inject+wake: a real file change wakes the agent once', asy
   const wake = followups[0]
   assert.equal(wake?.source?.kind, 'context-imports-wake')
   assert.notEqual(wake?.source?.kind, 'context-imports')
+})
+
+await check('the wake message is a host notice with a one-line summary (C2)', async () => {
+  // The conversation view renders a known ContextForm plus its fields; the
+  // invented form 'wake' rendered the wake opaquely, so the reason was only
+  // visible on the trajectory page (known limitation C2). The delivered wake
+  // must carry form:'notice' + a non-empty summary bounded by the host's
+  // 120-char notice rule, and the summary must say WHY (which files, what
+  // happened). Assert the ACTUAL fields on the delivered message (iron rule 16).
+  const session = makeSession(root, [])
+  const followups = []
+  await runPlugin({
+    entry: liveEntry({ watchDebounceMs: 50, minReinjectIntervalMs: 50 }),
+    session,
+    captureFollowup: (message) => followups.push(message),
+  })
+  assert.equal(followups.length, 0, 'no wake at injection time')
+  watchFile(join(root, 'imports', 'extra.md'))
+  await waitOut()
+  assert.equal(followups.length, 1, 'the file change wakes once')
+  const wake = followups[0]
+  assert.equal(wake?.source?.kind, 'context-imports-wake', 'the wake keeps its own kind (inBatch guard)')
+  assert.equal(wake?.source?.form, 'notice', 'form must be a host ContextForm value, not the invented wake')
+  assert.equal(typeof wake?.source?.summary, 'string', 'a notice must carry a summary')
+  assert.ok(wake.source.summary.length > 0, 'the summary must not be empty')
+  assert.ok(
+    wake.source.summary.length <= 120,
+    `the summary must respect the host 120-char notice bound, got ${wake.source.summary.length}: ${wake.source.summary}`,
+  )
+  assert.ok(
+    wake.source.summary.includes('imports/extra.md'),
+    `the summary must name the changed file by its injected label, got: ${wake.source.summary}`,
+  )
+  assert.ok(
+    wake.source.summary.includes('changed on disk'),
+    `the summary must state the reason, got: ${wake.source.summary}`,
+  )
+  // The model-facing body is unchanged: the full localized sentence.
+  const text = wake?.content?.[0]?.text ?? ''
+  assert.match(text, /changed on disk/, 'the full wake sentence stays in the message body')
 })
 
 await check('churn throttle: bursts inside the window wake once', async () => {
